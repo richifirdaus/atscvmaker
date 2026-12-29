@@ -1,11 +1,12 @@
 /**
- * ATS CV Maker — Cloudflare Worker (ES Module)
+ * ATS CV Maker & Review ATS — Cloudflare Worker (ES Module)
  *
- * Environment Variables / Secrets (atur di Cloudflare Dashboard atau wrangler.toml):
- * - GEMINI_API_KEY (Secret, wajib): API key Google Gemini dari Google AI Studio.
- * - GEMINI_MODEL   (Var, opsional): default "gemini-2.5-flash".
- * - ALLOWED_ORIGIN (Var, opsional): default "*" (ganti ke domain produksi Anda untuk keamanan).
- * - MAX_USERS      (Var, opsional): default "100".
+ * Environment Variables / Secrets (Cloudflare Dashboard → Settings → Runtime variables and secrets):
+ * - GEMINI_API_KEY          (Secret, wajib)    : API key Google Gemini dari Google AI Studio.
+ * - GEMINI_MODEL            (Var, opsional)    : default "gemini-2.5-flash".
+ * - ALLOWED_ORIGIN          (Var, opsional)    : default "*" (mis. "https://richifirdaus.github.io").
+ * - MAX_USERS               (Var, opsional)    : default "100".
+ * - ADMIN_KEY               (Secret, opsional) : Token admin untuk POST /api/reset-stats.
  *
  * KV Namespace Binding (opsional, untuk menyimpan counter pengguna terdaftar secara persisten):
  * - CV_STATS: binding KV namespace (key "registered_users").
@@ -19,12 +20,13 @@ let memoryFallbackCount = 0;
 function getCorsHeaders(request, env) {
   const allowedOrigin = env.ALLOWED_ORIGIN || "*";
   const requestOrigin = request.headers.get("Origin") || "";
+  const list = allowedOrigin.split(",").map((s) => s.trim()).filter(Boolean);
   const origin =
     allowedOrigin === "*"
       ? "*"
-      : allowedOrigin.split(",").map((s) => s.trim()).includes(requestOrigin)
+      : list.includes(requestOrigin)
       ? requestOrigin
-      : allowedOrigin.split(",")[0].trim();
+      : list[0] || "*";
 
   return {
     "Access-Control-Allow-Origin": origin,
@@ -43,6 +45,14 @@ function jsonResponse(data, status, corsHeaders) {
       ...corsHeaders,
     },
   });
+}
+
+function normalizePhone62(raw) {
+  let digits = String(raw || "").replace(/\D+/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("0")) digits = "62" + digits.slice(1);
+  else if (digits.startsWith("8")) digits = "62" + digits;
+  return digits;
 }
 
 async function getUserCount(env) {
@@ -67,107 +77,13 @@ async function incrementUserCount(env) {
   return { count: memoryFallbackCount, max };
 }
 
-function buildGeminiPrompt(payload) {
-  const typeLabel = payload.type === "organization" ? "pengalaman organisasi" : "pengalaman kerja";
-  const role = String(payload.role || "").trim() || "(Posisi belum diisi)";
-  const org = String(payload.organization || "").trim() || "(Instansi belum diisi)";
-  const context = String(payload.context || "").trim();
-  const existing = Array.isArray(payload.existingBullets)
-    ? payload.existingBullets.map((b) => String(b || "").trim()).filter(Boolean)
-    : [];
-
-  return [
-    "Kamu adalah seorang Recruiter & ATS CV Writer senior di Indonesia.",
-    `Buatkan 4 bullet point profesional berbahasa Indonesia untuk bagian ${typeLabel} pada CV ATS-friendly.`,
-    "",
-    `Posisi: ${role}`,
-    `Perusahaan/Organisasi: ${org}`,
-    context ? `Konteks Proyek: ${context}` : "",
-    existing.length > 0
-      ? `Draft bullet saat ini (sempurnakan agar lebih kuat dan ATS-friendly):\n- ${existing.join("\n- ")}`
-      : "Belum ada draft bullet. Buat berdasarkan posisi dan konteks di atas.",
-    "",
-    "Aturan WAJIB:",
-    "1. Awali setiap bullet dengan kata kerja aktif yang kuat (mis. Mengelola, Merancang, Memverifikasi, Mengoptimalkan, Menyusun).",
-    "2. Gunakan pendekatan formula XYZ (Mencapai X, diukur dengan Y, dengan melakukan Z).",
-    "3. JANGAN mengarang angka palsu; jika data metrik belum ada di draft, gunakan placeholder singkat dalam tanda kurung siku seperti [angka] atau [output].",
-    "4. JANGAN gunakan tanda em-dash (—).",
-    "5. Ringkas, jelas, 1 kalimat per bullet (maksimal ~28 kata per bullet).",
-    "6. Output HANYA JSON valid dengan format persis: {\"bullets\": [\"...\", \"...\", \"...\", \"...\"]}",
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
-function parseBulletsFromText(text) {
-  const cleaned = String(text || "")
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/```\s*$/i, "")
-    .trim();
-
-  try {
-    const parsed = JSON.parse(cleaned);
-    if (Array.isArray(parsed.bullets)) {
-      return parsed.bullets
-        .map((item) => String(item || "").replace(/^[-•*]\s*/, "").replace(/—/g, "-").trim())
-        .filter(Boolean)
-        .slice(0, 6);
-    }
-    if (Array.isArray(parsed)) {
-      return parsed
-        .map((item) => String(item || "").replace(/^[-•*]\s*/, "").replace(/—/g, "-").trim())
-        .filter(Boolean)
-        .slice(0, 6);
-    }
-  } catch {
-    // Fallback line-by-line parsing if model ignores JSON format
-  }
-
-  return cleaned
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^[\d.)\-•*]+\s*/, "").replace(/—/g, "-").trim())
-    .filter((line) => line.length > 10 && !line.startsWith("{") && !line.startsWith("}"))
-    .slice(0, 6);
-}
-
-async function handleAiBullets(request, env, corsHeaders) {
+async function callGeminiJson(env, prompt, maxOutputTokens = 4096, temperature = 0.45) {
   if (!env.GEMINI_API_KEY) {
-    return jsonResponse(
-      { error: "GEMINI_API_KEY belum dikonfigurasi pada Cloudflare Worker." },
-      500,
-      corsHeaders
-    );
-  }
-
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return jsonResponse({ error: "Payload JSON tidak valid." }, 400, corsHeaders);
-  }
-
-  if (!body || typeof body !== "object") {
-    return jsonResponse({ error: "Body request harus berupa objek JSON." }, 400, corsHeaders);
-  }
-
-  const hasContext =
-    String(body.role || "").trim() ||
-    String(body.organization || "").trim() ||
-    String(body.context || "").trim() ||
-    (Array.isArray(body.existingBullets) && body.existingBullets.some((b) => String(b || "").trim()));
-
-  if (!hasContext) {
-    return jsonResponse(
-      { error: "Mohon isi minimal Posisi, Nama Perusahaan/Organisasi, atau draft bullet terlebih dahulu." },
-      400,
-      corsHeaders
-    );
+    throw { status: 500, message: "GEMINI_API_KEY belum dikonfigurasi pada Cloudflare Worker." };
   }
 
   const model = (env.GEMINI_MODEL || DEFAULT_MODEL).trim();
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
-
-  const prompt = buildGeminiPrompt(body);
 
   let apiRes;
   try {
@@ -177,43 +93,401 @@ async function handleAiBullets(request, env, corsHeaders) {
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: prompt }] }],
         generationConfig: {
-          temperature: 0.65,
-          maxOutputTokens: 700,
+          temperature,
+          maxOutputTokens,
           responseMimeType: "application/json",
         },
       }),
     });
   } catch (err) {
-    return jsonResponse(
-      { error: "Gagal terhubung ke Gemini API.", detail: String(err?.message || err) },
-      502,
-      corsHeaders
-    );
+    throw { status: 502, message: "Gagal terhubung ke Gemini API.", detail: String(err?.message || err) };
   }
 
   if (!apiRes.ok) {
     const errText = await apiRes.text().catch(() => "");
-    return jsonResponse(
-      { error: `Gemini API mengembalikan status ${apiRes.status}.`, detail: errText.slice(0, 300) },
-      502,
-      corsHeaders
-    );
+    throw { status: 502, message: `Gemini API mengembalikan status ${apiRes.status}.`, detail: errText.slice(0, 350) };
   }
 
   const result = await apiRes.json();
-  const candidateText =
-    result?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-  const bullets = parseBulletsFromText(candidateText);
+  const text = result?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+  return { text, model };
+}
 
-  if (!bullets.length) {
+function safeParseJson(text) {
+  const cleaned = String(text || "")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
+}
+
+/* =========================================================
+ * 1. AI BULLET WRITER
+ * ========================================================= */
+function buildBulletsPrompt(payload) {
+  const typeLabel = payload.type === "organization" ? "pengalaman organisasi" : "pengalaman kerja";
+  const role = String(payload.role || "").trim() || "(Posisi belum diisi)";
+  const org = String(payload.organization || "").trim() || "(Instansi belum diisi)";
+  const context = String(payload.context || "").trim();
+  const targetRole = String(payload.targetRole || "").trim();
+  const existing = Array.isArray(payload.existingBullets)
+    ? payload.existingBullets.map((b) => String(b || "").trim()).filter(Boolean)
+    : [];
+
+  return [
+    "Kamu adalah Senior Recruiter & Editor CV ATS Indonesia. Tugasmu merapikan dan mempertajam kalimat secara LANGSUNG berdasarkan fakta real kandidat, BUKAN menulis kalimat generik AI.",
+    `Bagian: ${typeLabel}`,
+    targetRole ? `Target Posisi yang Dilamar: ${targetRole}` : "",
+    `Posisi/Peran: ${role}`,
+    `Perusahaan/Organisasi/Penyelenggara: ${org}`,
+    context ? `Konteks Proyek: ${context}` : "",
+    existing.length > 0
+      ? `Draft bullet real dari user (UBAH LANGSUNG kalimat ini agar lebih tajam, konkret, dan relevan dengan Target Posisi, TANPA menghapus fakta atau angka yang sudah ada):\n- ${existing.join("\n- ")}`
+      : "User belum menulis draft. Buat maksimal 3-4 kerangka bullet yang realistis untuk peran & Target Posisi di atas, dengan slot capaian kosong agar user mengisi capaian realnya sendiri.",
+    "",
+    "Aturan WAJIB (ANTI-SLOP):",
+    "1. Awali setiap bullet dengan kata kerja aktif konkret (mis. Menyusun, Mengelola, Memverifikasi, Menganalisis, Merancang, Menangani, Mengembangkan).",
+    "2. Selaraskan diksi dan kata kunci dengan Target Posisi (jika diisi). Jangan gunakan bahasa berlebihan atau basa-basi.",
+    "3. DILARANG memakai kata klise/slop seperti: 'bertanggung jawab atas', 'berdedikasi tinggi', 'dinamis', 'visioner', 'sinergi', 'holistik', 'proaktif dalam', 'secara signifikan', 'secara optimal', 'efektif dan efisien', 'berkontribusi besar'.",
+    "4. DILARANG mengarang angka, persentase, tools, atau hasil yang tidak ditulis user. Biarkan user mengisi bagian capaian realnya dengan placeholder jelas di tanda kurung siku, contoh: [isi capaian/angka real, mis. 20 dokumen/hari atau turun 15%].",
+    "5. Jika user sudah menulis draft berisi angka/fakta real, pertahankan angka tersebut apa adanya dan langsung perbaiki struktur kalimatnya (1 kalimat padat, maksimal ~26 kata per bullet).",
+    "6. DILARANG memakai tanda em-dash (—).",
+    '7. Output HANYA JSON valid: {"bullets": ["...", "...", "..."]}',
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function parseBulletsFromText(text) {
+  try {
+    const parsed = safeParseJson(text);
+    const list = Array.isArray(parsed.bullets) ? parsed.bullets : Array.isArray(parsed) ? parsed : [];
+    if (list.length) {
+      return list
+        .map((item) => String(item || "").replace(/^[-•*]\s*/, "").replace(/—/g, "-").trim())
+        .filter(Boolean)
+        .slice(0, 6);
+    }
+  } catch {
+    // Fallback line-by-line
+  }
+
+  return String(text || "")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[\d.)\-•*]+\s*/, "").replace(/—/g, "-").trim())
+    .filter((line) => line.length > 10 && !line.startsWith("{") && !line.startsWith("}"))
+    .slice(0, 6);
+}
+
+async function handleAiBullets(request, env, corsHeaders) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Payload JSON tidak valid." }, 400, corsHeaders);
+  }
+
+  const hasContext =
+    String(body?.role || "").trim() ||
+    String(body?.organization || "").trim() ||
+    String(body?.context || "").trim() ||
+    (Array.isArray(body?.existingBullets) && body.existingBullets.some((b) => String(b || "").trim()));
+
+  if (!hasContext) {
     return jsonResponse(
-      { error: "AI tidak menghasilkan bullet point yang valid. Silakan coba lagi." },
-      502,
+      { error: "Mohon isi minimal Posisi, Nama Perusahaan/Organisasi, atau draft bullet terlebih dahulu." },
+      400,
       corsHeaders
     );
   }
 
-  return jsonResponse({ bullets, model }, 200, corsHeaders);
+  try {
+    const { text, model } = await callGeminiJson(env, buildBulletsPrompt(body), 700, 0.35);
+    const bullets = parseBulletsFromText(text);
+    if (!bullets.length) {
+      return jsonResponse({ error: "AI tidak menghasilkan bullet point yang valid." }, 502, corsHeaders);
+    }
+    return jsonResponse({ bullets, model }, 200, corsHeaders);
+  } catch (err) {
+    return jsonResponse(
+      { error: err.message || "Gagal memproses AI.", detail: err.detail || "" },
+      err.status || 502,
+      corsHeaders
+    );
+  }
+}
+
+/* =========================================================
+ * 2. ATS CV REVIEW (Format Standar Laporan PDF)
+ * ========================================================= */
+function buildReviewPrompt({ cvText, targetRole, jobDescription }) {
+  const safeCv = String(cvText || "").slice(0, 18000);
+  const safeRole = String(targetRole || "").trim() || "(Tentukan target role paling relevan dari isi CV)";
+  const safeJd = String(jobDescription || "").trim().slice(0, 4000);
+
+  return [
+    "Kamu adalah Senior Recruiter & ATS Specialist Indonesia.",
+    "Lakukan evaluasi CV mendalam berbahasa Indonesia baku mengikuti struktur baku Laporan Review CV ATS di bawah ini.",
+    "",
+    `TARGET ROLE BENCHMARK: ${safeRole}`,
+    safeJd ? `JOB DESCRIPTION PEMBANDING:\n${safeJd}` : "",
+    "TEKS CV KANDIDAT:",
+    safeCv,
+    "",
+    "Pedoman Evaluasi Wajib:",
+    "- Jangan gunakan tanda em-dash (—); gunakan tanda hubung en-dash (–) untuk rentang tanggal dan '-' atau ':' untuk jeda kalimat.",
+    "- Perhatikan aturan ATS praktis: 1 kolom bersih, bullet (•) lengkap, tanggal rata kanan 1 baris dengan en-dash (–), konsistensi bahasa (jangan campur judul Inggris & isi Indonesia), fresh graduate taruh Pendidikan di atas Pengalaman Kerja, gabungkan Proyek Kuliah/Skripsi ke Pendidikan, bedakan Pelatihan/Bootcamp dari Sertifikasi resmi (BNSP/TOEIC), Skills paling bawah dipisah koma tanpa level bahasa, hilangkan label mentah ('E-mail:', 'Portofolio:', '(certificate)', '.pdf').",
+    "- Berikan contoh perbaikan nyata berbasis isi CV kandidat (jangan mengarang angka baru; gunakan placeholder [jumlah] jika angka belum tersedia).",
+    "- Pilih metode ringkasan profil yang tepat (mis. M-T-I, C-P-V, P-A-V, atau B-T-V) dan formula bullet pengalaman (XYZ / CAR-PAR / WHO).",
+    "",
+    "Output WAJIB berupa JSON valid dengan skema PERSIS berikut:",
+    JSON.stringify({
+      candidateName: "Nama lengkap kandidat dari CV",
+      experienceSummary: "Ringkasan pengalaman kandidat 1-2 kalimat",
+      targetRoleBenchmark: "Posisi 1 / Posisi 2 / Posisi 3 (Level)",
+      overallScore: 78,
+      parameters: [
+        { name: "1. Resume Parsing & Struktur", score: 76, analysis: "Analisis singkat dan konkret..." },
+        { name: "2. Kesesuaian Pendidikan & Urutan", score: 80, analysis: "Analisis singkat dan konkret..." },
+        { name: "3. Kecocokan Skills & Keywords", score: 75, analysis: "Analisis singkat dan konkret..." },
+        { name: "4. Relevansi Pengalaman & Metrik", score: 82, analysis: "Analisis singkat dan konkret..." },
+        { name: "5. Kelengkapan Metadata & Kebersihan Teks", score: 77, analysis: "Analisis singkat dan konkret..." },
+      ],
+      disclaimer:
+        "Catatan: Skor di atas merupakan simulasi perhitungan bobot berdasarkan cara kerja algoritma parsing dan rekomendasi kandidat pada sistem ATS (yang menilai kesesuaian jurusan, kepadatan kata kunci teknis, konsistensi bahasa, dan struktur klasifikasi pengalaman), bukan hasil dari aplikasi ATS tertentu.",
+      recruiterNotes: [
+        { title: "Judul Poin Utama 1", detail: "Penjelasan konkret dan tajam..." },
+        { title: "Judul Poin Utama 2", detail: "Penjelasan konkret dan tajam..." },
+        { title: "Judul Poin Utama 3", detail: "Penjelasan konkret dan tajam..." },
+      ],
+      sectionReviews: [
+        {
+          code: "A",
+          title: "Tampilan Visual & Keterbacaan ATS",
+          currentCondition: "Kondisi saat ini berdasarkan teks CV...",
+          requiredFix: "Perbaikan wajib yang spesifik...",
+          exampleTitle: "Contoh Perbaikan Tata Letak:",
+          exampleContent: "Baris contoh perbaikan siap pakai (pisahkan baris dengan \\n)...",
+          smallCheck: "Detail kecil yang perlu dicek...",
+        },
+      ],
+      keywordCategories: [
+        { category: "Kategori Keahlian 1", keywords: ["Keyword 1", "Keyword 2", "Keyword 3"] },
+        { category: "Kategori Keahlian 2", keywords: ["Keyword 4", "Keyword 5", "Keyword 6"] },
+        { category: "Kategori Keahlian 3", keywords: ["Keyword 7", "Keyword 8", "Keyword 9"] },
+      ],
+      recommendedOrder: [
+        "Header (Nama Lengkap, Maksimal 3 Target Role, Kota & Provinsi, Kontak, Hyperlink LinkedIn & Portofolio)",
+        "Ringkasan Profil",
+        "Pendidikan",
+        "Pengalaman Kerja",
+        "Pengalaman Organisasi",
+        "Sertifikasi & Pelatihan",
+        "Keahlian (paling bawah)",
+      ],
+      prioritySteps: [
+        { title: "Judul Langkah Prioritas 1", detail: "Aksi paling berdampak..." },
+        { title: "Judul Langkah Prioritas 2", detail: "Aksi paling berdampak..." },
+        { title: "Judul Langkah Prioritas 3", detail: "Aksi paling berdampak..." },
+      ],
+      extractedCandidate: {
+        nama: "Nama Lengkap",
+        kota: "Kota, Provinsi",
+        noTelp: "08...",
+        email: "email@domain.com",
+        pendidikan: "S1 / D3 Jurusan",
+        universitas: "Nama Universitas",
+        pekerjaan: "Posisi / Pengalaman terakhir",
+        statusSaatIni: "Open to Work",
+      },
+    }),
+    "",
+    "Pastikan `sectionReviews` berisi 7 sampai 8 bagian lengkap: A (Tampilan Visual & Keterbacaan ATS), B (Header / Data Diri), C (Ringkasan Profil), D (Pendidikan), E (Pengalaman Kerja / Magang), F (Pengalaman Organisasi), G (Pelatihan / Sertifikasi), H (Keahlian / Skills).",
+    "Pastikan `overallScore` mendekati rata-rata dari 5 parameter `parameters[].score`.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function sanitizeReviewResult(raw) {
+  const num = (v, fallback = 75) => {
+    const n = Math.round(Number(v));
+    return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fallback;
+  };
+  const params = Array.isArray(raw?.parameters) ? raw.parameters.slice(0, 5) : [];
+  const avg =
+    params.length > 0
+      ? Math.round(params.reduce((acc, p) => acc + num(p?.score, 75), 0) / params.length)
+      : num(raw?.overallScore, 75);
+
+  return {
+    candidateName: String(raw?.candidateName || "Kandidat").trim(),
+    experienceSummary: String(raw?.experienceSummary || "").trim(),
+    targetRoleBenchmark: String(raw?.targetRoleBenchmark || "").trim(),
+    overallScore: num(raw?.overallScore, avg),
+    parameters: params.map((p, i) => ({
+      name: String(p?.name || `${i + 1}. Parameter ATS`).trim(),
+      score: num(p?.score, 75),
+      analysis: String(p?.analysis || "").trim(),
+    })),
+    disclaimer:
+      String(raw?.disclaimer || "").trim() ||
+      "Catatan: Skor di atas merupakan simulasi perhitungan bobot berdasarkan cara kerja algoritma parsing dan rekomendasi kandidat pada sistem ATS, bukan hasil dari aplikasi ATS tertentu.",
+    recruiterNotes: (Array.isArray(raw?.recruiterNotes) ? raw.recruiterNotes : []).map((n) => ({
+      title: String(n?.title || "Catatan").trim(),
+      detail: String(n?.detail || "").trim(),
+    })),
+    sectionReviews: (Array.isArray(raw?.sectionReviews) ? raw.sectionReviews : []).map((s, idx) => ({
+      code: String(s?.code || String.fromCharCode(65 + idx)).trim(),
+      title: String(s?.title || "").trim(),
+      currentCondition: String(s?.currentCondition || "").trim(),
+      requiredFix: String(s?.requiredFix || "").trim(),
+      exampleTitle: String(s?.exampleTitle || "Contoh Perbaikan:").trim(),
+      exampleContent: String(s?.exampleContent || "").replace(/—/g, "-").trim(),
+      smallCheck: String(s?.smallCheck || "").trim(),
+    })),
+    keywordCategories: (Array.isArray(raw?.keywordCategories) ? raw.keywordCategories : []).map((k) => ({
+      category: String(k?.category || "Kategori").trim(),
+      keywords: Array.isArray(k?.keywords)
+        ? k.keywords.map((w) => String(w || "").trim()).filter(Boolean)
+        : [],
+    })),
+    recommendedOrder: (Array.isArray(raw?.recommendedOrder) ? raw.recommendedOrder : [])
+      .map((item) => String(item || "").trim())
+      .filter(Boolean),
+    prioritySteps: (Array.isArray(raw?.prioritySteps) ? raw.prioritySteps : []).map((p) => ({
+      title: String(p?.title || "").trim(),
+      detail: String(p?.detail || "").trim(),
+    })),
+    extractedCandidate: {
+      nama: String(raw?.extractedCandidate?.nama || raw?.candidateName || "").trim(),
+      kota: String(raw?.extractedCandidate?.kota || "").trim(),
+      noTelp: normalizePhone62(raw?.extractedCandidate?.noTelp || ""),
+      email: String(raw?.extractedCandidate?.email || "").trim().toLowerCase(),
+      pendidikan: String(raw?.extractedCandidate?.pendidikan || "").trim(),
+      universitas: String(raw?.extractedCandidate?.universitas || "").trim(),
+      pekerjaan: String(raw?.extractedCandidate?.pekerjaan || "").trim(),
+      statusSaatIni: String(raw?.extractedCandidate?.statusSaatIni || "Open to Work").trim(),
+    },
+  };
+}
+
+function buildProfilePrompt(body) {
+  const tagline = String(body?.tagline || "").trim();
+  const education = String(body?.education || "").trim();
+  const city = String(body?.city || "").trim();
+  const experiences = Array.isArray(body?.experiences) ? body.experiences.filter(Boolean).join("; ") : "";
+  const organizations = Array.isArray(body?.organizations) ? body.organizations.filter(Boolean).join("; ") : "";
+  const skills = Array.isArray(body?.skills) ? body.skills.filter(Boolean).join(", ") : "";
+  const existingProfile = String(body?.existingProfile || "").trim();
+
+  return [
+    "Kamu adalah Senior Recruiter & Editor CV ATS Indonesia. Ubah atau susun 1 paragraf Profil Singkat (Summary) berbahasa Indonesia secara LANGSUNG, padat, dan bebas kalimat klise AI.",
+    tagline ? `Target Posisi / Tagline: ${tagline}` : "",
+    city ? `Domisili: ${city}` : "",
+    education ? `Pendidikan: ${education}` : "",
+    experiences ? `Pengalaman Kerja Real: ${experiences}` : "",
+    organizations ? `Pengalaman Organisasi Real: ${organizations}` : "",
+    skills ? `Keahlian Real: ${skills}` : "",
+    existingProfile
+      ? `Draft profil real dari user (UBAH LANGSUNG kalimat ini agar lebih tajam, konkret, dan relevan dengan Target Posisi, pertahankan semua fakta/angka asli):\n${existingProfile}`
+      : "User belum menulis draft. Susun ringkasan langsung dari fakta real di atas dan arahkan ke Target Posisi.",
+    "",
+    "Aturan WAJIB (ANTI-SLOP):",
+    "1. Panjang 2 sampai 4 kalimat padat dalam 1 paragraf utuh (~45-75 kata).",
+    "2. Tanpa kata 'Saya' atau 'Aku' di awal kalimat; langsung mulai dari latar belakang/peran yang relevan dengan Target Posisi.",
+    "3. DILARANG memakai klise/slop seperti: 'berdedikasi tinggi', 'pekerja keras', 'semangat belajar tinggi', 'mampu bekerja individu maupun tim', 'dinamis', 'visioner', 'berorientasi pada hasil' (tanpa bukti), 'berkontribusi secara signifikan', 'sinergi', 'holistik'.",
+    "4. DILARANG mengarang angka, pengalaman, tools, atau capaian baru. Jika user belum menuliskan capaian real, sisipkan 1 slot singkat agar user mengisinya sendiri: [isi capaian real, mis. hasil proyek/angka].",
+    "5. DILARANG menggunakan tanda em-dash (—).",
+    '6. Output HANYA JSON valid: {"profile": "..."}',
+  ].filter(Boolean).join("\n");
+}
+
+async function handleAiProfile(request, env, corsHeaders) {
+  if (!env.GEMINI_API_KEY) {
+    return jsonResponse({ error: "GEMINI_API_KEY belum dikonfigurasi di Cloudflare Secret." }, 500, corsHeaders);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Body JSON tidak valid." }, 400, corsHeaders);
+  }
+  const hasContext =
+    String(body?.tagline || "").trim() ||
+    String(body?.education || "").trim() ||
+    String(body?.existingProfile || "").trim() ||
+    (Array.isArray(body?.experiences) && body.experiences.length) ||
+    (Array.isArray(body?.organizations) && body.organizations.length);
+
+  if (!hasContext) {
+    return jsonResponse(
+      { error: "Mohon isi minimal Tagline, Pendidikan, Pengalaman, atau draft Profil Singkat terlebih dahulu." },
+      400,
+      corsHeaders
+    );
+  }
+
+  try {
+    const { text, model } = await callGeminiJson(env, buildProfilePrompt(body), 500, 0.35);
+    const cleaned = String(text || "").replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+    const parsed = JSON.parse(cleaned);
+    const profile = String(parsed?.profile || "").replace(/\u2014/g, ", ").trim();
+    if (!profile) {
+      return jsonResponse({ error: "AI tidak menghasilkan profil singkat yang valid." }, 502, corsHeaders);
+    }
+    return jsonResponse({ profile, model }, 200, corsHeaders);
+  } catch (err) {
+    return jsonResponse(
+      { error: err.message || "Gagal memproses AI profil singkat.", detail: err.detail || "" },
+      err.status || 502,
+      corsHeaders
+    );
+  }
+}
+
+async function handleReviewCv(request, env, corsHeaders) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Payload JSON tidak valid." }, 400, corsHeaders);
+  }
+
+  const cvText = String(body?.cvText || "").trim();
+  if (cvText.length < 80) {
+    return jsonResponse(
+      { error: "Teks CV terlalu pendek atau gagal dibaca. Pastikan file PDF/DOCX berisi teks yang bisa diseleksi (bukan scan gambar)." },
+      400,
+      corsHeaders
+    );
+  }
+
+  try {
+    const { text, model } = await callGeminiJson(
+      env,
+      buildReviewPrompt({
+        cvText,
+        targetRole: body?.targetRole,
+        jobDescription: body?.jobDescription,
+      }),
+      6000,
+      0.4
+    );
+
+    const parsed = safeParseJson(text);
+    const report = sanitizeReviewResult(parsed);
+
+    return jsonResponse({ report, model }, 200, corsHeaders);
+  } catch (err) {
+    return jsonResponse(
+      { error: err.message || "Gagal menganalisis CV.", detail: err.detail || "" },
+      err.status || 502,
+      corsHeaders
+    );
+  }
 }
 
 export default {
@@ -236,7 +510,6 @@ export default {
       return jsonResponse(stats, 200, corsHeaders);
     }
 
-
     if (request.method === "POST" && (path === "/api/reset-stats" || path === "/reset-stats")) {
       if (!env.ADMIN_KEY || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_KEY}`) {
         return jsonResponse({ error: "Unauthorized" }, 401, corsHeaders);
@@ -249,6 +522,14 @@ export default {
       return jsonResponse({ reset: true, ...stats }, 200, corsHeaders);
     }
 
+    if (request.method === "POST" && (path === "/api/ai-profile" || path === "/ai-profile")) {
+      return handleAiProfile(request, env, corsHeaders);
+    }
+
+    if (request.method === "POST" && (path === "/api/review-cv" || path === "/review-cv")) {
+      return handleReviewCv(request, env, corsHeaders);
+    }
+
     if (
       request.method === "POST" &&
       (path === "/api/ai-bullets" || path === "/ai-bullets" || path === "/generate" || path === "/")
@@ -257,7 +538,11 @@ export default {
     }
 
     if (request.method === "GET" && path === "/") {
-      return jsonResponse({ ok: true, service: "ats-cv-maker-worker" }, 200, corsHeaders);
+      return jsonResponse(
+        { ok: true, service: "ats-cv-maker-worker", endpoints: ["/api/stats", "/api/ai-bullets", "/api/ai-profile", "/api/review-cv"] },
+        200,
+        corsHeaders
+      );
     }
 
     return jsonResponse({ error: "Endpoint tidak ditemukan." }, 404, corsHeaders);

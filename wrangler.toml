@@ -4,15 +4,21 @@ compatibility_date = "2026-01-01"
 
 [vars]
 GEMINI_MODEL = "gemini-2.5-flash"
-ALLOWED_ORIGIN = "https://ats-cv-maker.firdausrichi.workers.dev"
+ALLOWED_ORIGIN = "https://richifirdaus.github.io"
 MAX_USERS = "100"
 
 # Opsional: aktifkan KV namespace agar counter pengguna terdaftar permanen.
-# Jalankan: npx wrangler kv namespace create CV_STATS
-# Lalu uncomment 3 baris di bawah dan ganti <YOUR_KV_ID>:
+# npx wrangler kv namespace create CV_STATS
 # [[kv_namespaces]]
 # binding = "CV_STATS"
 # id = "<YOUR_KV_ID>"
 
-# Wajib set secret sebelum deploy via CLI:
+# Wajib set secret di Cloudflare Dashboard atau CLI:
 # npx wrangler secret put GEMINI_API_KEY
+#
+# Opsional untuk auto-sync ke Google Sheet Talent Pool:
+# npx wrangler secret put TALENT_POOL_WEBHOOK_URL
+# npx wrangler secret put TALENT_POOL_SECRET
+#
+# Opsional untuk endpoint POST /api/reset-stats:
+# npx wrangler secret put ADMIN_KEY
