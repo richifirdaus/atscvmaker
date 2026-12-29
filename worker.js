@@ -3,7 +3,7 @@
  *
  * Environment Variables / Secrets (Cloudflare Dashboard → Settings → Runtime variables and secrets):
  * - GEMINI_API_KEY          (Secret, wajib)    : API key Google Gemini dari Google AI Studio.
- * - GEMINI_MODEL            (Var, opsional)    : default "gemini-2.5-flash".
+ * - GEMINI_MODEL            (Var, opsional)    : default "gemini-helium" (auto-fallback ke hydrogen/3.8-flash/3.5-flash-lite jika 404).
  * - ALLOWED_ORIGIN          (Var, opsional)    : default "*" (mis. "https://richifirdaus.github.io").
  * - MAX_USERS               (Var, opsional)    : default "100".
  * - ADMIN_KEY               (Secret, opsional) : Token admin untuk POST /api/reset-stats.
@@ -12,7 +12,8 @@
  * - CV_STATS: binding KV namespace (key "registered_users").
  */
 
-const DEFAULT_MODEL = "gemini-2.5-flash";
+const DEFAULT_MODEL = "gemini-helium";
+const FALLBACK_MODELS = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
 const DEFAULT_MAX_USERS = 100;
 const KV_COUNT_KEY = "registered_users";
 let memoryFallbackCount = 0;
@@ -82,35 +83,52 @@ async function callGeminiJson(env, prompt, maxOutputTokens = 4096, temperature =
     throw { status: 500, message: "GEMINI_API_KEY belum dikonfigurasi pada Cloudflare Worker." };
   }
 
-  const model = (env.GEMINI_MODEL || DEFAULT_MODEL).trim();
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const primary = (env.GEMINI_MODEL || DEFAULT_MODEL).trim();
+  const candidates = [primary, ...FALLBACK_MODELS.filter((m) => m !== primary)];
+  let lastError = null;
 
-  let apiRes;
-  try {
-    apiRes = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature,
-          maxOutputTokens,
-          responseMimeType: "application/json",
-        },
-      }),
-    });
-  } catch (err) {
-    throw { status: 502, message: "Gagal terhubung ke Gemini API.", detail: String(err?.message || err) };
-  }
+  for (const model of candidates) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
 
-  if (!apiRes.ok) {
+    let apiRes;
+    try {
+      apiRes = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature,
+            maxOutputTokens,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+    } catch (err) {
+      lastError = { status: 502, message: "Gagal terhubung ke Gemini API.", detail: String(err?.message || err) };
+      continue;
+    }
+
+    if (apiRes.ok) {
+      const result = await apiRes.json();
+      const text = result?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+      return { text, model };
+    }
+
     const errText = await apiRes.text().catch(() => "");
-    throw { status: 502, message: `Gemini API mengembalikan status ${apiRes.status}.`, detail: errText.slice(0, 350) };
+    lastError = {
+      status: 502,
+      message: `Gemini API (${model}) mengembalikan status ${apiRes.status}.`,
+      detail: errText.slice(0, 350),
+    };
+
+    // Jika bukan 404 (model tidak ditemukan/dipensiunkan), stop agar tidak membakar kuota
+    if (apiRes.status !== 404) {
+      throw lastError;
+    }
   }
 
-  const result = await apiRes.json();
-  const text = result?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-  return { text, model };
+  throw lastError || { status: 502, message: "Tidak ada model Gemini yang merespons." };
 }
 
 function safeParseJson(text) {
@@ -223,74 +241,83 @@ async function handleAiBullets(request, env, corsHeaders) {
  * 2. ATS CV REVIEW (Format Standar Laporan PDF)
  * ========================================================= */
 function buildReviewPrompt({ cvText, targetRole, jobDescription }) {
-  const safeCv = String(cvText || "").slice(0, 18000);
-  const safeRole = String(targetRole || "").trim() || "(Tentukan target role paling relevan dari isi CV)";
-  const safeJd = String(jobDescription || "").trim().slice(0, 4000);
+  const safeCv = String(cvText || "").slice(0, 24000);
+  const safeRole = String(targetRole || "").trim() || "(Tentukan 3 target role paling relevan dari isi CV kandidat)";
+  const safeJd = String(jobDescription || "").trim().slice(0, 6000);
 
   return [
-    "Kamu adalah Senior Recruiter & ATS Specialist Indonesia.",
-    "Lakukan evaluasi CV mendalam berbahasa Indonesia baku mengikuti struktur baku Laporan Review CV ATS di bawah ini.",
+    "Kamu adalah Senior Recruiter & ATS Specialist Indonesia yang membuat LAPORAN REVIEW CV ATS profesional setara dokumen konsultasi 6 sampai 8 halaman.",
+    "Hasil review HARUS SANGAT MENDALAM, SPESIFIK, TAJAM, dan MENGUTIP LANGSUNG isi CV kandidat (bukan saran umum/generik/AI slop).",
     "",
     `TARGET ROLE BENCHMARK: ${safeRole}`,
     safeJd ? `JOB DESCRIPTION PEMBANDING:\n${safeJd}` : "",
     "TEKS CV KANDIDAT:",
     safeCv,
     "",
-    "Pedoman Evaluasi Wajib:",
-    "- Jangan gunakan tanda em-dash (—); gunakan tanda hubung en-dash (–) untuk rentang tanggal dan '-' atau ':' untuk jeda kalimat.",
-    "- Perhatikan aturan ATS praktis: 1 kolom bersih, bullet (•) lengkap, tanggal rata kanan 1 baris dengan en-dash (–), konsistensi bahasa (jangan campur judul Inggris & isi Indonesia), fresh graduate taruh Pendidikan di atas Pengalaman Kerja, gabungkan Proyek Kuliah/Skripsi ke Pendidikan, bedakan Pelatihan/Bootcamp dari Sertifikasi resmi (BNSP/TOEIC), Skills paling bawah dipisah koma tanpa level bahasa, hilangkan label mentah ('E-mail:', 'Portofolio:', '(certificate)', '.pdf').",
-    "- Berikan contoh perbaikan nyata berbasis isi CV kandidat (jangan mengarang angka baru; gunakan placeholder [jumlah] jika angka belum tersedia).",
-    "- Pilih metode ringkasan profil yang tepat (mis. M-T-I, C-P-V, P-A-V, atau B-T-V) dan formula bullet pengalaman (XYZ / CAR-PAR / WHO).",
+    "ATURAN WAJIB (SANGAT KETAT):",
+    "1. Gunakan bahasa Indonesia baku, tegas, objektif, dan profesional seperti rekruter senior yang membedah CV secara tatap muka.",
+    "2. DILARANG memakai em-dash (—). Gunakan en-dash (–) khusus untuk rentang tanggal dan '-' atau ':' untuk jeda kalimat.",
+    "3. DILARANG mengarang angka, persentase, tools, atau pengalaman baru yang tidak tertulis di CV kandidat. Pada contoh perbaikan bullet/profil, jika angka/hasil belum ada di CV, gunakan placeholder jelas: [isi angka/capaian real, mis. ...].",
+    "4. DILARANG menulis jawaban pendek atau umum. Setiap parameter di tabel, setiap catatan rekruter, dan setiap bagian A sampai H harus mengutip teks/fakta/kesalahan nyata dari CV di atas.",
+    "5. Evaluasi wajib memeriksa seluruh standar ATS praktis berikut:",
+    "   - Struktur 1 kolom bersih, bullet (•) rapi, tanggal rata kanan 1 baris dengan format Bulan Tahun – Bulan Tahun (en-dash).",
+    "   - Konsistensi bahasa (jangan campur judul bagian Inggris dengan isi Indonesia atau sebaliknya).",
+    "   - Urutan bagian sesuai profil (fresh graduate: Pendidikan di atas Pengalaman; berpengalaman: Pengalaman di atas Pendidikan).",
+    "   - Proyek kuliah/skripsi digabung rapi ke Pendidikan (atau bagian Proyek terpisah bila memang relevan kuat).",
+    "   - Bedakan jelas Sertifikasi resmi (BNSP, TOEIC, lisensi profesi) dari Pelatihan/Bootcamp/Course.",
+    "   - Keahlian/Skills paling bawah, dipisah koma, dikelompokkan rapi (tanpa level subjektif seperti 'Intermediate'/'Fluent' atau progress bar).",
+    "   - Metadata & kebersihan teks: hilangkan label mentah ('E-mail:', 'Portofolio:', 'No. HP:', '(certificate)', '.pdf'), pastikan portofolio berupa URL lengkap (https://...), cek typo, kapitalisasi, dan tanda baca.",
+    "   - Gunakan metode ringkasan profil yang paling cocok (M-T-I, C-P-V, P-A-V, atau B-T-V) dan sebutkan alasannya.",
+    "   - Pada Bagian E (Pengalaman Kerja/Magang), TULIS ULANG bullet real dari SETIAP pengalaman utama kandidat menggunakan formula XYZ / CAR-PAR / WHO secara lengkap (bukan cuma 1 contoh).",
+    "   - Pada Bagian F (Pengalaman Organisasi), tulis ulang contoh bullet real dari organisasi kandidat bila ada di CV (bila tidak ada di CV, jelaskan apakah perlu ditambahkan atau cukup dihilangkan).",
     "",
     "Output WAJIB berupa JSON valid dengan skema PERSIS berikut:",
     JSON.stringify({
       candidateName: "Nama lengkap kandidat dari CV",
-      experienceSummary: "Ringkasan pengalaman kandidat 1-2 kalimat",
-      targetRoleBenchmark: "Posisi 1 / Posisi 2 / Posisi 3 (Level)",
-      overallScore: 78,
+      experienceSummary: "Ringkasan mendalam 2-3 kalimat tentang latar belakang, durasi pengalaman, bidang utama, dan kecocokan awal dengan target role.",
+      targetRoleBenchmark: "Posisi 1 / Posisi 2 / Posisi 3 (Level, mis. Fresh Graduate / Entry-Level / Mid-Level)",
+      overallScore: 76,
       parameters: [
-        { name: "1. Resume Parsing & Struktur", score: 76, analysis: "Analisis singkat dan konkret..." },
-        { name: "2. Kesesuaian Pendidikan & Urutan", score: 80, analysis: "Analisis singkat dan konkret..." },
-        { name: "3. Kecocokan Skills & Keywords", score: 75, analysis: "Analisis singkat dan konkret..." },
-        { name: "4. Relevansi Pengalaman & Metrik", score: 82, analysis: "Analisis singkat dan konkret..." },
-        { name: "5. Kelengkapan Metadata & Kebersihan Teks", score: 77, analysis: "Analisis singkat dan konkret..." },
+        { name: "1. Resume Parsing & Struktur", score: 75, analysis: "Analisis teknis mendalam 2-4 kalimat yang mengutip kondisi nyata struktur/format/bullet/tanggal dari CV." },
+        { name: "2. Kesesuaian Pendidikan & Urutan", score: 78, analysis: "Analisis teknis mendalam 2-4 kalimat tentang jurusan, IPK/proyek akademik, dan ketepatan urutan bagian." },
+        { name: "3. Kecocokan Skills & Keywords", score: 72, analysis: "Analisis teknis mendalam 2-4 kalimat membandingkan kata kunci di CV vs standar Target Role/JD (sebutkan kata kunci yang sudah ada dan yang hilang)." },
+        { name: "4. Relevansi Pengalaman & Metrik", score: 78, analysis: "Analisis teknis mendalam 2-4 kalimat tentang kekuatan bullet, kata kerja aktif, dan ada/tidaknya metrik kuantitatif nyata." },
+        { name: "5. Kelengkapan Metadata & Kebersihan Teks", score: 77, analysis: "Analisis teknis mendalam 2-4 kalimat tentang header, kontak, format link, label mentah, typo, dan konsistensi bahasa." },
       ],
       disclaimer:
         "Catatan: Skor di atas merupakan simulasi perhitungan bobot berdasarkan cara kerja algoritma parsing dan rekomendasi kandidat pada sistem ATS (yang menilai kesesuaian jurusan, kepadatan kata kunci teknis, konsistensi bahasa, dan struktur klasifikasi pengalaman), bukan hasil dari aplikasi ATS tertentu.",
       recruiterNotes: [
-        { title: "Judul Poin Utama 1", detail: "Penjelasan konkret dan tajam..." },
-        { title: "Judul Poin Utama 2", detail: "Penjelasan konkret dan tajam..." },
-        { title: "Judul Poin Utama 3", detail: "Penjelasan konkret dan tajam..." },
+        { title: "Kekuatan Utama yang Menjual", detail: "Penjelasan konkret 2-3 kalimat mengutip pengalaman/skill/capaian asli kandidat yang paling menarik bagi hiring manager." },
+        { title: "Celah Terbesar yang Menurunkan Skor", detail: "Penjelasan konkret 2-3 kalimat tentang kekurangan paling krusial di CV (mis. kurang metrik, bahasa campur, atau keyword kurang)." },
+        { title: "Persepsi Pertama Rekruter (6 Detik Pertama)", detail: "Penjelasan jujur bagaimana mata rekruter membaca 1/3 halaman atas CV ini saat screening cepat." },
+        { title: "Penyesuaian Strategis untuk Target Role", detail: "Penjelasan konkret hal apa yang perlu ditonjolkan atau diringkas agar posisi kandidat lebih kuat dibanding pelamar lain." },
       ],
       sectionReviews: [
         {
           code: "A",
           title: "Tampilan Visual & Keterbacaan ATS",
-          currentCondition: "Kondisi saat ini berdasarkan teks CV...",
-          requiredFix: "Perbaikan wajib yang spesifik...",
-          exampleTitle: "Contoh Perbaikan Tata Letak:",
-          exampleContent: "Baris contoh perbaikan siap pakai (pisahkan baris dengan \\n)...",
-          smallCheck: "Detail kecil yang perlu dicek...",
+          currentCondition: "Uraian detail kondisi tata letak, kolom, konsistensi heading, bullet, dan format tanggal yang terbaca dari teks CV.",
+          requiredFix: "Daftar langkah perbaikan wajib yang spesifik dan bisa langsung dieksekusi (pisahkan tiap poin dengan \n).",
+          exampleTitle: "Contoh Perbaikan Tata Letak & Format Tanggal:",
+          exampleContent: "Contoh nyata multi-baris siap pakai sesuai isi CV kandidat...",
+          smallCheck: "Cek detail kecil seperti konsistensi spasi, em-dash, en-dash tanggal, font, atau halaman berlebih.",
         },
       ],
       keywordCategories: [
-        { category: "Kategori Keahlian 1", keywords: ["Keyword 1", "Keyword 2", "Keyword 3"] },
-        { category: "Kategori Keahlian 2", keywords: ["Keyword 4", "Keyword 5", "Keyword 6"] },
-        { category: "Kategori Keahlian 3", keywords: ["Keyword 7", "Keyword 8", "Keyword 9"] },
+        { category: "Kompetensi Inti / Hard Skills", keywords: ["Keyword 1", "Keyword 2", "Keyword 3", "Keyword 4", "Keyword 5", "Keyword 6"] },
+        { category: "Tools / Software / Platform", keywords: ["Tool 1", "Tool 2", "Tool 3", "Tool 4", "Tool 5"] },
+        { category: "Metodologi / Proses / Regulasi", keywords: ["Proses 1", "Proses 2", "Proses 3", "Proses 4", "Proses 5"] },
+        { category: "Istilah Teknis & Industri (JD Match)", keywords: ["Istilah 1", "Istilah 2", "Istilah 3", "Istilah 4", "Istilah 5"] },
       ],
       recommendedOrder: [
-        "Header (Nama Lengkap, Maksimal 3 Target Role, Kota & Provinsi, Kontak, Hyperlink LinkedIn & Portofolio)",
+        "Header (Nama Lengkap, Tagline Maks. 3 Target Role, Kota & Provinsi | No. HP | Email | LinkedIn | Link Portofolio)",
         "Ringkasan Profil",
-        "Pendidikan",
-        "Pengalaman Kerja",
-        "Pengalaman Organisasi",
-        "Sertifikasi & Pelatihan",
-        "Keahlian (paling bawah)",
+        "...",
       ],
       prioritySteps: [
-        { title: "Judul Langkah Prioritas 1", detail: "Aksi paling berdampak..." },
-        { title: "Judul Langkah Prioritas 2", detail: "Aksi paling berdampak..." },
-        { title: "Judul Langkah Prioritas 3", detail: "Aksi paling berdampak..." },
+        { title: "Langkah Prioritas 1 (Dampak Tertinggi)", detail: "Instruksi aksi konkret 2-3 kalimat tentang bagian pertama yang wajib langsung diubah hari ini." },
+        { title: "Langkah Prioritas 2 (Penguatan Isi & Metrik)", detail: "Instruksi aksi konkret 2-3 kalimat tentang penambahan metrik/keyword sesuai Target Role." },
+        { title: "Langkah Prioritas 3 (Polesan Akhir & Kebersihan ATS)", detail: "Instruksi aksi konkret 2-3 kalimat tentang pengecekan akhir format, link aktif, bahasa, dan ekspor PDF." },
       ],
       extractedCandidate: {
         nama: "Nama Lengkap",
@@ -304,7 +331,15 @@ function buildReviewPrompt({ cvText, targetRole, jobDescription }) {
       },
     }),
     "",
-    "Pastikan `sectionReviews` berisi 7 sampai 8 bagian lengkap: A (Tampilan Visual & Keterbacaan ATS), B (Header / Data Diri), C (Ringkasan Profil), D (Pendidikan), E (Pengalaman Kerja / Magang), F (Pengalaman Organisasi), G (Pelatihan / Sertifikasi), H (Keahlian / Skills).",
+    "WAJIB sertakan SEMUA 8 bagian di `sectionReviews` secara lengkap dan mendalam (JANGAN dilewati satu pun):",
+    "- A: Tampilan Visual & Keterbacaan ATS",
+    "- B: Header / Data Diri",
+    "- C: Ringkasan Profil (cantumkan 1 contoh paragraf rewrite siap pakai lengkap sesuai rumus M-T-I / C-P-V / P-A-V / B-T-V)",
+    "- D: Pendidikan (cantumkan contoh format rapi + penggabungan IPK/Skripsi/Proyek Akademik jika ada)",
+    "- E: Pengalaman Kerja / Magang (bedah dan rewrite bullet real dari SETIAP posisi kerja utama kandidat, beri tanda [isi angka/capaian real] bila belum ada angkanya)",
+    "- F: Pengalaman Organisasi (bedah dan rewrite bullet real organisasi kandidat bila ada)",
+    "- G: Pelatihan / Sertifikasi (pisahkan Sertifikasi resmi vs Pelatihan/Bootcamp, cantumkan contoh penulisan rapi)",
+    "- H: Keahlian / Skills (kelompokkan rapi, dipisah koma, tanpa level subjektif)",
     "Pastikan `overallScore` mendekati rata-rata dari 5 parameter `parameters[].score`.",
   ]
     .filter(Boolean)
@@ -473,8 +508,8 @@ async function handleReviewCv(request, env, corsHeaders) {
         targetRole: body?.targetRole,
         jobDescription: body?.jobDescription,
       }),
-      6000,
-      0.4
+      16384,
+      0.35
     );
 
     const parsed = safeParseJson(text);
